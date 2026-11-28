@@ -1,0 +1,75 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust for iOS
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-ios
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ios-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release --locked --target aarch64-apple-ios
+
+      - name: Sign
+        run: |
+          brew install ldid dpkg
+          cp target/aarch64-apple-ios/release/relayserver relayserver
+          ldid -SEntitlements.xml relayserver
+          ldid -e relayserver
+          file relayserver
+          otool -L relayserver
+          otool -l relayserver | grep -A4 -E "LC_VERSION_MIN_IPHONEOS|LC_BUILD_VERSION"
+
+      - name: Package
+        run: |
+          version=$(awk '/^Version:/ {print $2}' relay-package/layout/DEBIAN/control)
+          rm -rf pkg && cp -R relay-package/layout pkg
+          rm -f pkg/.gitignore
+          mkdir -p pkg/usr/local/bin
+          install -m 755 relayserver pkg/usr/local/bin/relayserver
+          chmod 755 pkg/DEBIAN/preinst pkg/DEBIAN/prerm pkg/DEBIAN/postinst
+          deb="relayserver_${version}_iphoneos-arm.deb"
+          dpkg-deb --root-owner-group -Zgzip -b pkg "$deb"
+          dpkg-deb -c "$deb"
+          shasum -a 256 "$deb" relayserver | tee SHA256SUMS
+          echo "DEB=$deb" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relayserver
+          path: |
+            ${{ env.DEB }}
+            relayserver
+            SHA256SUMS
+
+      - name: Release
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest "$DEB" relayserver SHA256SUMS \
+            --title "relayserver (latest master)" \
+            --notes "Built from ${GITHUB_SHA}. Rootful deb for jailbroken iOS (arm64)."

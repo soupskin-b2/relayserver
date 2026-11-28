@@ -16,8 +16,11 @@ pub trait Resource: Send + Sync + Sized {
             std::panic::AssertUnwindSafe(self.generate())
                 .catch_unwind().await
                 .map_err(|e| {
-                    println!("paniced with {:?}", e.downcast_ref::<&str>());
-                    RelayError::ResourcePanic(e.downcast_ref::<&str>().unwrap_or(&"failed to str!").to_string())
+                    let msg = e.downcast_ref::<&str>().map(|s| s.to_string())
+                        .or_else(|| e.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string());
+                    log!("panicked with {msg}");
+                    RelayError::ResourcePanic(msg)
                 })
                 .and_then(|a| a)
         }
@@ -48,10 +51,9 @@ impl<T: Resource> Deref for ResourceManager<T> {
 
 impl<T: Resource> Drop for ResourceManager<T> {
     fn drop(&mut self) {
-        let my_ref = self.death_signal.take().expect("Death empty; already dropped?");
-        tokio::spawn(async move {
-            my_ref.send(()).await.unwrap()
-        });
+        if let Some(my_ref) = self.death_signal.take() {
+            let _ = my_ref.try_send(());
+        }
     }
 }
 
@@ -122,11 +124,11 @@ impl<T: Resource + 'static> ResourceManager<T> {
                 let mut result = loop_manager.resource.generate_unwind_safe().await;
                 while let Err(e) = result {
 
-                    println!("resource failed with {e}");
+                    log!("connect failed: {e}");
                     
                     let shared_err = Arc::new(e);
                     resolve_items(Err(shared_err.clone()), &mut sig_recv, &mut retry_now_recv);
-                    let retry_in = backoff.next().unwrap();
+                    let retry_in = backoff.next().unwrap_or(Duration::from_secs(30));
 
                     let is_final = matches!(*shared_err, RelayError::DoNotRetry(_));
 
@@ -147,13 +149,16 @@ impl<T: Resource + 'static> ResourceManager<T> {
                     *loop_manager.resource_state.lock().await = ResourceState::Generating;
                     result = loop_manager.resource.generate_unwind_safe().await;
                 }
-                current_resource = result.unwrap();
+                current_resource = match result {
+                    Ok(handle) => handle,
+                    Err(_) => break 'stop,
+                };
                 *loop_manager.refreshed_at.lock().await = SystemTime::now();
                 *loop_manager.resource_state.lock().await = ResourceState::Generated;
                 let _ = generated_send.send(());
                 resolve_items(Ok(()), &mut sig_recv, &mut retry_now_recv);
             }
-            println!("Resource task closed");
+            log!("Resource task closed");
         });
 
         manager
@@ -167,7 +172,7 @@ impl<T: Resource + 'static> ResourceManager<T> {
     }
 
     pub async fn request_update(&self) {
-        self.retry_signal.send(()).await.unwrap();
+        let _ = self.retry_signal.send(()).await;
     }
 
     pub async fn refresh(&self) -> Result<(), RelayError> {
@@ -179,18 +184,17 @@ impl<T: Resource + 'static> ResourceManager<T> {
     }
 
     async fn refresh_option(&self, now: bool) -> Result<(), RelayError> {
-        let elapsed = self.refreshed_at.lock().await.elapsed().unwrap();
+        let elapsed = self.refreshed_at.lock().await.elapsed().unwrap_or(MAX_RESOURCE_REGEN);
         if elapsed < MAX_RESOURCE_REGEN {
             return Ok(())
         }
         let (send, confirm) = oneshot::channel();
-        self.request_retries.send(send).await.unwrap();
-        if now {
-            self.retry_now_signal.send(()).await.unwrap();
-        } else {
-            self.retry_signal.send(()).await.unwrap();
-        }
-        Ok(tokio::time::timeout(MAX_RESOURCE_WAIT, confirm).await.map_err(|_| RelayError::ResourceTimeout)?.unwrap()?)
+        self.request_retries.send(send).await.map_err(|_| RelayError::Closed)?;
+        let signal = if now { &self.retry_now_signal } else { &self.retry_signal };
+        signal.send(()).await.map_err(|_| RelayError::Closed)?;
+        Ok(tokio::time::timeout(MAX_RESOURCE_WAIT, confirm).await
+            .map_err(|_| RelayError::ResourceTimeout)?
+            .map_err(|_| RelayError::Closed)??)
     }
 
 }

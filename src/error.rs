@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-
-
 #[derive(Error, Debug)]
 pub enum RelayError {
     #[error("Plist parsing error: {0}")]
@@ -24,5 +22,8 @@ pub enum RelayError {
     WSError(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("JSON error: {0}")]
     JSONError(#[from] serde_json::Error),
+    #[error("Protocol error: {0}")]
+    Protocol(String),
+    #[error("Connection closed")]
+    Closed,
 }
-

@@ -1,11 +1,10 @@
-
 use std::io::Cursor;
+use std::time::Duration;
 
 use crate::c::{nac_init_rs, nac_key_establishment_rs, nac_sign_rs};
 use crate::error::RelayError;
 use plist::{Data, Error};
-use serde::{Serialize, Deserialize};
-
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -35,11 +34,15 @@ pub async fn generate_validation_data() -> Result<Vec<u8>, RelayError> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .use_rustls_tls()
-        .build()
-        .unwrap();
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()?;
 
-    let key = client.get("http://static.ess.apple.com/identity/validation/cert-1.0.plist")
-        .send().await?;
+    let key = client
+        .get("http://static.ess.apple.com/identity/validation/cert-1.0.plist")
+        .send()
+        .await?
+        .error_for_status()?;
     let response: CertsResponse = plist::from_bytes(&key.bytes().await?)?;
     let certs: Vec<u8> = response.cert.into();
 
@@ -47,18 +50,18 @@ pub async fn generate_validation_data() -> Result<Vec<u8>, RelayError> {
     let ctx = nac_init_rs(&certs, &mut output_req)?;
 
     let init = SessionInfoRequest {
-        session_info_request: output_req.into()
+        session_info_request: output_req.into(),
     };
 
     let info = plist_to_buf(&init)?;
     let activation = client.post("https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/initializeValidation")
         .body(info)
-        .send().await?;
+        .send().await?
+        .error_for_status()?;
 
     let response: SessionInfoResponse = plist::from_bytes(&activation.bytes().await?)?;
     let output: Vec<u8> = response.session_info.into();
     nac_key_establishment_rs(ctx, &output)?;
 
-    
     Ok(nac_sign_rs(ctx, &[])?)
 }

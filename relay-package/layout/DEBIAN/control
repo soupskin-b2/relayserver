@@ -1,9 +1,9 @@
 Package: dev.copper.relayserver
-Name: relay-package
+Name: relayserver
 Depends: 
-Version: 0.0.1
+Version: 0.1.0
 Architecture: iphoneos-arm
-Description: A background server
+Description: Registration relay provider for OpenBubbles-compatible servers (keeps the iPhone awake, logs to /var/log/relayserver.log)
 Maintainer: Tae Hagen
 Author: Tae Hagen
 Section: Tools
